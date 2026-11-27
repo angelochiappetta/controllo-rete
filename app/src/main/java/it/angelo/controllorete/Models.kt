@@ -12,19 +12,42 @@ data class Device(
     val isGateway: Boolean = false,
     val isSelf: Boolean = false,
     val lastSeen: Long = System.currentTimeMillis(),
+    val friendlyName: String? = null,
+    val model: String? = null,
+    val manufacturer: String? = null,
+    val type: DeviceType = DeviceType.UNKNOWN,
+    val services: Set<String> = emptySet(),
+    val ports: Set<Int> = emptySet(),
+    val netbiosName: String? = null,
+    val mdnsHost: String? = null,
+    val webTitle: String? = null,
 ) {
     /** Chiave stabile per riconoscere il dispositivo tra una scansione e l'altra. */
     val key: String get() = mac?.takeIf { it != "00:00:00:00:00:00" } ?: ip
 
     val displayName: String
         get() = customName
-            ?: hostname?.takeIf { it != ip }
+            ?: friendlyName
+            ?: netbiosName
+            ?: mdnsHost?.let(::shortHost)
+            ?: hostname?.let(::shortHost)
             ?: when {
                 isSelf -> "Questo telefono"
-                isGateway -> "Router"
-                vendor != null -> vendor
-                else -> "Dispositivo sconosciuto"
+                isGateway -> webTitle ?: "Router"
+                else -> null
             }
+            ?: model
+            ?: webTitle
+            ?: vendor?.takeIf { !it.startsWith("MAC") }
+            ?: if (type != DeviceType.UNKNOWN) type.label else "Dispositivo sconosciuto"
+
+    /** Riga descrittiva: produttore e modello, se li conosciamo. */
+    val details: String?
+        get() = listOfNotNull(manufacturer ?: vendor?.takeIf { !it.startsWith("MAC") }, model)
+            .distinct()
+            .filter { it != displayName }
+            .joinToString(" ")
+            .ifBlank { null }
 }
 
 data class NetworkInfo(
@@ -52,4 +75,10 @@ data class PingStats(
     val maxMs: Long?,
 ) {
     val lossPercent: Int get() = if (sent == 0) 0 else ((sent - received) * 100) / sent
+}
+
+/** "Galaxy-S21.fritz.box" -> "Galaxy-S21"; lascia stare gli indirizzi IP. */
+fun shortHost(h: String): String? {
+    if (h.isBlank() || h.first().isDigit() && h.count { it == '.' } == 3) return null
+    return h.substringBefore('.').takeIf { it.isNotBlank() && !it.equals("localhost", true) }
 }

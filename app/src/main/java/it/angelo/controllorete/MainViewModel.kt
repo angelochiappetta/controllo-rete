@@ -18,6 +18,7 @@ data class UiState(
     val network: NetworkInfo = NetworkInfo(),
     val devices: List<Device> = emptyList(),
     val scanning: Boolean = false,
+    val identifying: Boolean = false,
     val progress: Float = 0f,
     val monitoring: Boolean = false,
     val alertsEnabled: Boolean = true,
@@ -38,6 +39,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val scanner = NetworkScanner(app)
     private val storage = Storage(app)
     private val notifier = Notifier(app)
+    private val identifier = Identifier(app)
 
     private val _state = MutableStateFlow(UiState(alertsEnabled = storage.alertsEnabled))
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -62,9 +64,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val found = scanner.scan(_state.value.network) { done, total ->
                 _state.update { it.copy(progress = done.toFloat() / total) }
             }
+            _state.update { it.copy(identifying = true) }
+            val ids = identifier.identify(found.map { it.ip })
+            val identified = found.map { d -> applyIdentity(d, ids[d.ip]) }
             val known = storage.knownKeys(networkKey)
             val firstScan = known.isEmpty()
-            val devices = found.map {
+            val devices = identified.map {
                 it.copy(
                     customName = storage.customName(it.key),
                     isNew = !firstScan && it.key !in known,
@@ -79,6 +84,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     devices = devices + previous,
                     scanning = false,
+                    identifying = false,
                     progress = 1f,
                     lastScan = System.currentTimeMillis(),
                 )
@@ -163,6 +169,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             s.copy(devices = s.devices.map { if (it.key == device.key) it.copy(customName = newName) else it })
         }
         _detail.update { it?.copy(device = it.device.copy(customName = newName)) }
+    }
+
+    private fun applyIdentity(d: Device, id: Identity?): Device {
+        val base = d.copy(
+            friendlyName = id?.friendlyName,
+            model = id?.model,
+            manufacturer = id?.manufacturer,
+            netbiosName = id?.netbiosName,
+            mdnsHost = id?.mdnsHost,
+            webTitle = id?.webTitle,
+            services = id?.services ?: emptySet(),
+            ports = id?.ports ?: emptySet(),
+        )
+        return base.copy(type = Identifier.guessType(base, id))
     }
 
     private fun notifyNew(newOnes: List<Device>) {
