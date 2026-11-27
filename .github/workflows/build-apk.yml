@@ -14,7 +14,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      # L'SDK Android è già installato sui runner ubuntu-latest (ANDROID_HOME).
       - name: Compila
         run: |
           chmod +x gradlew
