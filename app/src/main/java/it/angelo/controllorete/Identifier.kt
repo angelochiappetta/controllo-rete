@@ -15,6 +15,7 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.MulticastSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -48,25 +49,46 @@ class Identifier(private val context: Context) {
         found.compute(ip) { _, old -> f(old ?: Identity()) }
     }
 
-    suspend fun identify(ips: List<String>): Map<String, Identity> = withContext(Dispatchers.IO) {
-        found.clear()
-        val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
-        val lock = wifi?.createMulticastLock("controllo-rete")?.apply { setReferenceCounted(false) }
-        try {
-            lock?.acquire()
+    /** Da chiamare all'inizio di ogni scansione. */
+    fun reset() = found.clear()
+
+    /**
+     * Ascolta chi si annuncia in rete (mDNS/Bonjour, SSDP/UPnP e NetBIOS in broadcast).
+     * Trova anche i dispositivi che ignorano ping e porte TCP, quindi va eseguita
+     * insieme alla scansione e i suoi indirizzi vanno aggiunti a quelli trovati.
+     */
+    suspend fun discover(broadcast: String?): Map<String, Identity> = withContext(Dispatchers.IO) {
+        withMulticastLock {
             coroutineScope {
-                val jobs = listOf(
+                listOf(
                     async { runCatching { mdnsBrowse() } },
+                    async { runCatching { mdnsListen() } },
                     async { runCatching { ssdpDiscover() } },
-                    async { perHost(ips) },
-                )
-                jobs.awaitAll()
+                    async { broadcast?.let { runCatching { netbiosBroadcast(it) } } },
+                ).awaitAll()
             }
-        } finally {
-            runCatching { lock?.release() }
         }
         HashMap(found)
     }
+
+    /** Interroga uno per uno i dispositivi trovati per scoprire nome, modello e porte. */
+    suspend fun identify(ips: List<String>): Map<String, Identity> = withContext(Dispatchers.IO) {
+        withMulticastLock { perHost(ips) }
+        HashMap(found)
+    }
+
+    private suspend fun <T> withMulticastLock(block: suspend () -> T): T {
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+        val lock = wifi?.createMulticastLock("controllo-rete")?.apply { setReferenceCounted(true) }
+        return try {
+            runCatching { lock?.acquire() }
+            block()
+        } finally {
+            runCatching { lock?.release() }
+        }
+    }
+
+    private fun isIpv4(ip: String) = ip.count { it == '.' } == 3 && ':' !in ip
 
     private suspend fun perHost(ips: List<String>) = coroutineScope {
         val sem = Semaphore(24)
@@ -121,10 +143,39 @@ class Identifier(private val context: Context) {
                 }
                 val p = DatagramPacket(buf, buf.size)
                 try { sock.receive(p) } catch (_: SocketTimeoutException) { continue }
-                val ip = p.address.hostAddress ?: continue
+                val ip = p.address.hostAddress?.takeIf(::isIpv4) ?: continue
                 val records = runCatching { Dns.parse(p.data.copyOf(p.length)) }.getOrNull() ?: continue
                 handleMdns(ip, records, discovered)
             }
+        }
+    }
+
+    /**
+     * Molti dispositivi rispondono a mDNS solo in multicast (non al nostro indirizzo),
+     * oppure si annunciano da soli: li ascoltiamo sulla porta 5353 del gruppo.
+     */
+    private fun mdnsListen() {
+        val group = InetAddress.getByName("224.0.0.251")
+        MulticastSocket(null).use { sock ->
+            sock.reuseAddress = true
+            sock.bind(InetSocketAddress(5353))
+            sock.soTimeout = 300
+            @Suppress("DEPRECATION")
+            sock.joinGroup(group)
+            val buf = ByteArray(9000)
+            val discovered = mutableSetOf<String>()
+            val end = System.currentTimeMillis() + 3500
+            while (System.currentTimeMillis() < end) {
+                val p = DatagramPacket(buf, buf.size)
+                try { sock.receive(p) } catch (_: SocketTimeoutException) { continue }
+                val ip = p.address.hostAddress?.takeIf(::isIpv4) ?: continue
+                // Qui arrivano anche le domande degli altri dispositivi: teniamo solo le risposte.
+                if (p.length < 12 || (p.data[2].toInt() and 0x80) == 0) continue
+                val records = runCatching { Dns.parse(p.data.copyOf(p.length)) }.getOrNull() ?: continue
+                handleMdns(ip, records, discovered)
+            }
+            @Suppress("DEPRECATION")
+            runCatching { sock.leaveGroup(group) }
         }
     }
 
@@ -216,13 +267,13 @@ class Identifier(private val context: Context) {
             while (System.currentTimeMillis() < end) {
                 val p = DatagramPacket(buf, buf.size)
                 try { sock.receive(p) } catch (_: SocketTimeoutException) { continue }
-                val ip = p.address.hostAddress ?: continue
+                val ip = p.address.hostAddress?.takeIf(::isIpv4) ?: continue
                 val text = String(p.data, 0, p.length)
                 Regex("(?im)^location:\\s*(\\S+)").find(text)?.groupValues?.get(1)?.let {
                     locations.getOrPut(ip) { mutableSetOf() } += it
                 }
+                merge(ip) { it.copy(services = it.services + "upnp") }
                 Regex("(?im)^server:\\s*(.+)$").find(text)?.groupValues?.get(1)?.trim()?.let { server ->
-                    merge(ip) { it.copy(services = it.services + "upnp") }
                     if (server.contains("PlayStation", true) || server.contains("Xbox", true))
                         merge(ip) { it.copy(model = it.model ?: server) }
                 }
@@ -250,32 +301,57 @@ class Identifier(private val context: Context) {
 
     // ---------------------------------------------------------------- NetBIOS
 
+    private val nbstatQuery = ByteArrayOutputStream().apply {
+        write(byteArrayOf(0x13, 0x37, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        write(0x20)
+        write("CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".toByteArray()) // "*" codificato
+        write(0)
+        write(byteArrayOf(0, 0x21, 0, 1)) // NBSTAT, IN
+    }.toByteArray()
+
     private fun netbios(ip: String) {
-        val q = ByteArrayOutputStream().apply {
-            write(byteArrayOf(0x13, 0x37, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0))
-            write(0x20)
-            write("CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".toByteArray()) // "*" codificato
-            write(0)
-            write(byteArrayOf(0, 0x21, 0, 1)) // NBSTAT, IN
-        }.toByteArray()
+        if (found[ip]?.netbiosName != null) return // già risposto al broadcast
         DatagramSocket().use { sock ->
             sock.soTimeout = 600
-            sock.send(DatagramPacket(q, q.size, InetAddress.getByName(ip), 137))
+            sock.send(DatagramPacket(nbstatQuery, nbstatQuery.size, InetAddress.getByName(ip), 137))
             val buf = ByteArray(1024)
             val p = DatagramPacket(buf, buf.size)
             sock.receive(p)
-            val d = p.data
-            val count = d[56].toInt() and 0xFF
-            for (i in 0 until count) {
-                val off = 57 + i * 18
-                if (off + 18 > p.length) break
-                val name = String(d, off, 15, Charsets.US_ASCII).trim()
-                val suffix = d[off + 15].toInt() and 0xFF
-                val group = (d[off + 16].toInt() and 0x80) != 0
-                if (suffix == 0 && !group && name.isNotBlank()) {
-                    merge(ip) { it.copy(netbiosName = it.netbiosName ?: name, services = it.services + "netbios") }
-                    break
-                }
+            parseNbstat(ip, p.data, p.length)
+        }
+    }
+
+    /** Una sola domanda all'indirizzo di broadcast: rispondono tutti i PC Windows e i NAS. */
+    private fun netbiosBroadcast(broadcast: String) {
+        DatagramSocket().use { sock ->
+            sock.broadcast = true
+            sock.soTimeout = 300
+            val addr = InetAddress.getByName(broadcast)
+            repeat(2) { sock.send(DatagramPacket(nbstatQuery, nbstatQuery.size, addr, 137)) }
+            val buf = ByteArray(1024)
+            val end = System.currentTimeMillis() + 2500
+            while (System.currentTimeMillis() < end) {
+                val p = DatagramPacket(buf, buf.size)
+                try { sock.receive(p) } catch (_: SocketTimeoutException) { continue }
+                val ip = p.address.hostAddress?.takeIf(::isIpv4) ?: continue
+                runCatching { parseNbstat(ip, p.data, p.length) }
+            }
+        }
+    }
+
+    private fun parseNbstat(ip: String, d: ByteArray, length: Int) {
+        if (length < 57) return
+        val count = d[56].toInt() and 0xFF
+        merge(ip) { it.copy(services = it.services + "netbios") }
+        for (i in 0 until count) {
+            val off = 57 + i * 18
+            if (off + 18 > length) break
+            val name = String(d, off, 15, Charsets.US_ASCII).trim()
+            val suffix = d[off + 15].toInt() and 0xFF
+            val group = (d[off + 16].toInt() and 0x80) != 0
+            if (suffix == 0 && !group && name.isNotBlank()) {
+                merge(ip) { it.copy(netbiosName = it.netbiosName ?: name) }
+                break
             }
         }
     }
@@ -294,7 +370,7 @@ class Identifier(private val context: Context) {
                 } catch (_: Exception) { null }
             }
         }.awaitAll().filterNotNull().toSet()
-        merge(ip) { it.copy(ports = open) }
+        merge(ip) { it.copy(ports = it.ports + open) }
 
         val web = when {
             80 in open -> "http://$ip/"
