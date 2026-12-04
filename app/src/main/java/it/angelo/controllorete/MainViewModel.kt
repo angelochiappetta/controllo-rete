@@ -61,9 +61,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             refreshNetwork()
             _state.update { it.copy(scanning = true, progress = 0f) }
-            val found = scanner.scan(_state.value.network) { done, total ->
+            val net = _state.value.network
+            identifier.reset()
+            // mDNS, SSDP e NetBIOS girano in parallelo alla scansione degli indirizzi:
+            // trovano anche chi non risponde né al ping né sulle porte TCP.
+            val discovery = async {
+                net.localIp?.let { identifier.discover(NetworkScanner.broadcastOf(it, net.prefixLength)) }
+                    ?: emptyMap()
+            }
+            val scanned = scanner.scan(net) { done, total ->
                 _state.update { it.copy(progress = done.toFloat() / total) }
             }
+            val announced = discovery.await()
+            val found = (scanned + extraDevices(net, scanned, announced.keys))
+                .sortedBy { NetworkScanner.ipToLong(it.ip) }
             _state.update { it.copy(identifying = true) }
             val ids = identifier.identify(found.map { it.ip })
             val identified = found.map { d -> applyIdentity(d, ids[d.ip]) }
@@ -107,8 +118,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val updated = current.map { d ->
                     async {
                         val latency = scanner.probe(d.ip, 800)
+                        // Chi è stato trovato solo via mDNS/SSDP/NetBIOS/ARP non risponde ai probe:
+                        // lo consideriamo online finché la prossima scansione completa lo ritrova.
+                        val silent = d.latencyMs == null && d.online
                         d.copy(
-                            online = latency != null,
+                            online = latency != null || silent,
                             latencyMs = latency,
                             lastSeen = if (latency != null) System.currentTimeMillis() else d.lastSeen,
                         )
@@ -169,6 +183,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             s.copy(devices = s.devices.map { if (it.key == device.key) it.copy(customName = newName) else it })
         }
         _detail.update { it?.copy(device = it.device.copy(customName = newName)) }
+    }
+
+    /** Dispositivi che si sono fatti vivi solo tramite mDNS/SSDP/NetBIOS. */
+    private fun extraDevices(net: NetworkInfo, scanned: List<Device>, announced: Set<String>): List<Device> {
+        val local = net.localIp ?: return emptyList()
+        val known = scanned.map { it.ip }.toSet()
+        return announced
+            .filter { it !in known && NetworkScanner.inSubnet(it, local, net.prefixLength) }
+            .sortedBy { NetworkScanner.ipToLong(it) }
+            .map { ip -> Device(ip = ip, isGateway = ip == net.gateway, isSelf = ip == local) }
     }
 
     private fun applyIdentity(d: Device, id: Identity?): Device {
